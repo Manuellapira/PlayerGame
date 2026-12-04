@@ -1,4 +1,4 @@
-// QUIVER CLASH 3D | STATUS: UPDATED (v5) - respawn at a random safe corner (fixes respawning where you died)
+using System;
 using System.Collections;
 using Unity.Netcode;
 using Unity.Netcode.Components;
@@ -25,12 +25,19 @@ public class PlayerStats : NetworkBehaviour
 
     [Tooltip("The Capsule's MeshRenderer - gets tinted with the player's color")]
     [SerializeField] Renderer body;
+    GameManager _gameManager = GameManager.Instance;
+
+    static readonly Color[] Palette =
+    {
+        new Color(0.35f, 0.55f, 1f),   // P1
+        new Color(1f, 0.5f, 0.4f),     // P2
+        new Color(0.4f, 0.85f, 0.5f),  // P3
+        new Color(1f, 0.8f, 0.3f)      // P4
+    };
 
     Color baseColor = Color.white;
     Renderer[] allRenderers;
-    Collider col;
-    Rigidbody rb;
-    PlayerController controller;
+    NetworkTransform netTransform;
 
     // server-only bookkeeping (not synced)
     float powerUpEndTime;
@@ -39,14 +46,12 @@ public class PlayerStats : NetworkBehaviour
     void Awake()
     {
         allRenderers = GetComponentsInChildren<Renderer>();
-        col = GetComponent<Collider>();
-        controller = GetComponent<PlayerController>();
-        rb = GetComponent<Rigidbody>();
+        netTransform = GetComponent<NetworkTransform>();
     }
 
     public override void OnNetworkSpawn()
     {
-        baseColor = PlayerColors.Get(OwnerClientId);
+        baseColor = Palette[(int)(OwnerClientId % (ulong)Palette.Length)];
         SetBodyColor(baseColor);
         ApplyAliveVisuals(IsAlive.Value);
         IsAlive.OnValueChanged += OnAliveChanged;
@@ -64,8 +69,6 @@ public class PlayerStats : NetworkBehaviour
     void ApplyAliveVisuals(bool alive)
     {
         foreach (var r in allRenderers) r.enabled = alive;
-        col.enabled = alive;          // a dead player can't be bumped into or block anyone
-        rb.useGravity = alive;        // ...and doesn't fall through the floor while the collider is off
     }
 
     void SetBodyColor(Color c)
@@ -81,18 +84,11 @@ public class PlayerStats : NetworkBehaviour
     }
 
     // ---------------- SERVER LOGIC ----------------
-
-    public bool TryConsumeAmmo()
-    {
-        if (!IsServer || Ammo.Value <= 0) return false;
-        Ammo.Value--;
-        return true;
-    }
-
+    
     public void TakeDamage(int amount, ulong attackerId)
     {
         if (!IsServer || !IsAlive.Value || Time.time < invulnerableUntil) return;
-        if (GameManager.Instance == null || !GameManager.Instance.IsMatchActive.Value) return;
+        if (_gameManager == null || !_gameManager.IsMatchActive.Value) return;
 
         if (ActivePowerUp.Value == PowerUpType.Shield)
         {
@@ -107,7 +103,9 @@ public class PlayerStats : NetworkBehaviour
         if (Health.Value == 0)
         {
             IsAlive.Value = false;
-            GameManager.Instance.OnPlayerEliminated(this, attackerId);
+            // park the (invisible) body in its spawn corner so it doesn't block anyone
+            TeleportTo(GameManager.Instance.GetSpawnPoint(OwnerClientId));
+            _gameManager.OnPlayerEliminated(this, attackerId);
             StartCoroutine(RespawnRoutine());
         }
     }
@@ -142,12 +140,6 @@ public class PlayerStats : NetworkBehaviour
         yield return new WaitForSeconds(RespawnDelay);
         if (GameManager.Instance.MatchOver.Value) yield break;
 
-        // 1) pick a random SAFE corner and move the still-hidden player there
-        TeleportTo(GameManager.Instance.GetRandomSpawnPoint(OwnerClientId));
-
-        // 2) give the teleport a moment to arrive, THEN bring the player back
-        yield return new WaitForSeconds(0.25f);
-
         Health.Value = MaxHealth;
         Ammo.Value = StartAmmo;
         ActivePowerUp.Value = PowerUpType.None;
@@ -160,7 +152,7 @@ public class PlayerStats : NetworkBehaviour
         // wait until the scene's GameManager exists, then move to our corner
         while (GameManager.Instance == null) yield return null;
         yield return null;
-        TeleportTo(GameManager.Instance.GetRandomSpawnPoint(OwnerClientId));
+        TeleportTo(GameManager.Instance.GetSpawnPoint(OwnerClientId));
     }
 
     /// <summary>Called by the server at the start of every match / rematch.</summary>
@@ -183,17 +175,13 @@ public class PlayerStats : NetworkBehaviour
     /// <summary>Respawn teleport: server tells the OWNER client to move (owner has authority over position).</summary>
     public void TeleportTo(Vector3 position)
     {
-        var target = new ClientRpcParams
-        {
-            Send = new ClientRpcSendParams { TargetClientIds = new[] { OwnerClientId } }
-        };
-        RespawnClientRpc(position, target);
+        RespawnClientRpc(position);
     }
 
-    [ClientRpc]
-    void RespawnClientRpc(Vector3 position, ClientRpcParams rpcParams = default)
+    [Rpc(SendTo.Owner)]
+    void RespawnClientRpc(Vector3 position)
     {
-        controller.TeleportOwner(position);   // runs on the owner only
+        netTransform.Teleport(position, Quaternion.identity, transform.localScale);
     }
 
     [ClientRpc]
@@ -204,7 +192,7 @@ public class PlayerStats : NetworkBehaviour
 
     IEnumerator Flash()
     {
-        SetBodyColor(Color.white);   // hit flash (white, so it never looks like the red player)
+        SetBodyColor(Color.red);
         yield return new WaitForSeconds(0.1f);
         SetBodyColor(baseColor);
     }
